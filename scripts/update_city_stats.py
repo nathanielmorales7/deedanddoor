@@ -80,36 +80,63 @@ def _download_csv(dest_path):
 
     with sync_playwright() as p:
         browser = p.chromium.launch()
-        page = browser.new_page()
-        page.goto(DOWNLOADS_URL, wait_until="domcontentloaded")
-
-        # Best-effort cookie-banner dismissal; don't fail the run if the
-        # banner isn't there or its markup has changed.
+        # A realistic desktop UA + viewport: some sites serve a stripped-down
+        # or blocked experience to the default Playwright/headless signature.
+        context = browser.new_context(
+            user_agent=(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            ),
+            viewport={"width": 1366, "height": 2200},
+        )
+        page = context.new_page()
         try:
-            page.get_by_role("button", name=re.compile("close", re.I)).first.click(timeout=5000)
-        except Exception:
-            pass
+            page.goto(DOWNLOADS_URL, wait_until="load", timeout=60000)
 
-        card = page.locator("#card-housing_market")
-        card.locator("select").nth(0).select_option("city")  # geography type
-        card.locator("select").nth(1).select_option("all")  # coverage
-        card.locator("select").nth(2).select_option(f"{start_month:02d}")  # start month
-        card.locator("select").nth(3).select_option(str(start_year))  # start year
-        card.locator("select").nth(4).select_option(f"{end_month:02d}")  # end month
-        card.locator("select").nth(5).select_option(str(end_year))  # end year
-
-        with page.expect_download(timeout=180000) as download_info:
-            card.locator("button.btn-download").click()
-            # A one-time "Tips for using this data" modal can appear first;
-            # confirm it if so, otherwise this is a no-op.
+            # Best-effort cookie-banner dismissal; don't fail the run if the
+            # banner isn't there or its markup has changed.
             try:
-                page.locator("button.tips-download-btn").click(timeout=8000)
+                page.get_by_role("button", name=re.compile("close", re.I)).first.click(timeout=5000)
             except Exception:
                 pass
-        download = download_info.value
-        download.save_as(str(dest_path))
 
-        browser.close()
+            card = page.locator("#card-housing_market")
+            # Make sure the card's controls have actually mounted (the page
+            # hydrates its download cards client-side) before touching them.
+            card.locator("select").first.wait_for(state="visible", timeout=45000)
+
+            card.locator("select").nth(0).select_option("city")  # geography type
+            card.locator("select").nth(1).select_option("all")  # coverage
+            card.locator("select").nth(2).select_option(f"{start_month:02d}")  # start month
+            card.locator("select").nth(3).select_option(str(start_year))  # start year
+            card.locator("select").nth(4).select_option(f"{end_month:02d}")  # end month
+            card.locator("select").nth(5).select_option(str(end_year))  # end year
+
+            with page.expect_download(timeout=180000) as download_info:
+                card.locator("button.btn-download").click()
+                # A one-time "Tips for using this data" modal can appear first;
+                # confirm it if so, otherwise this is a no-op.
+                try:
+                    page.locator("button.tips-download-btn").click(timeout=8000)
+                except Exception:
+                    pass
+            download = download_info.value
+            download.save_as(str(dest_path))
+        except Exception:
+            # Leave a screenshot + the page's HTML behind so a failure here
+            # (Redfin changed their UI, is blocking this request, etc.) can
+            # actually be diagnosed from the workflow's uploaded artifact
+            # instead of guessed at. Written next to the cwd (not under
+            # dest_path's tempdir, which gets wiped as soon as this
+            # exception unwinds past its `with` block).
+            try:
+                page.screenshot(path="redfin_debug.png", full_page=True)
+                Path("redfin_debug.html").write_text(page.content(), encoding="utf-8")
+            except Exception:
+                pass
+            raise
+        finally:
+            browser.close()
 
 
 def fetch_latest_prices(target_regions):
