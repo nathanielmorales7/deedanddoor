@@ -1,21 +1,41 @@
 #!/usr/bin/env python3
 """
 Updates the "median sale price" stat on each DFW city landing page from
-Redfin's public city-level housing market data (the "city_market_tracker"
-file Redfin publishes for free reuse via its Data Center).
+Redfin's public city-level housing market data.
+
+Redfin retired the old static bulk-download file this script used to read
+(city_market_tracker.tsv000.gz on S3 — it now 403s for everyone) and
+replaced it with an interactive "Data Center" download tool at
+https://www.redfin.com/news/data-center/downloads/ that generates a
+filtered CSV client-side when you pick a geography type and date range and
+click "Download Data". There's no plain file URL or documented API behind
+it (confirmed by watching the network traffic a real click produces), so
+this script drives a real (headless) browser with Playwright to click
+through that tool exactly like a person would, and reads whatever CSV
+comes out the other end.
 
 How it works:
-  1. Downloads and streams Redfin's city_market_tracker.tsv.gz (covers every
-     US city Redfin tracks, refreshed monthly).
-  2. For each city listed in cities.json, finds the most recent row where
-     region_type == "city" and property_type == "All Residential".
-  3. Rewrites the content between the "AUTO:PRICE:START" / "AUTO:PRICE:END"
-     HTML comments in that city's page with the new price and the month it's
-     as of.
+  1. Launches headless Chromium via Playwright and opens the Redfin Data
+     Center Downloads page.
+  2. On the "Housing Market Tracker" card: selects "Cities" as the
+     geography type, "All Cities" as coverage, and a date range covering
+     the last few months (so there's always at least one published month
+     to read, even right after a month flips over and the newest month
+     isn't published yet).
+  3. Clicks "Download Data" (confirming the one-time "Tips for using this
+     data" modal if it appears) and captures the resulting CSV download.
+  4. For each city listed in cities.json, finds the most recent row where
+     REGION TYPE == "City" and REGION NAME matches that city's
+     redfin_region (e.g. "Southlake, TX").
+  5. Rewrites the content between the "AUTO:PRICE:START" / "AUTO:PRICE:END"
+     HTML comments in that city's page with the new price and the month
+     it's as of.
 
 This script only edits text between those two markers — nothing else on the
 page is touched. If a city can't be found in the data (name mismatch, schema
 change upstream, etc.) it's skipped and reported, not guessed at.
+
+Requires: pip install playwright && playwright install --with-deps chromium
 
 Run manually to test:
     python3 update_city_stats.py --cities-dir ../../..
@@ -23,16 +43,16 @@ Run manually to test:
 
 import argparse
 import csv
-import gzip
-import io
 import json
 import re
 import sys
-import urllib.request
+import tempfile
 from datetime import datetime
 from pathlib import Path
 
-REDFIN_URL = "https://redfin-public-data.s3-us-west-2.amazonaws.com/redfin_market_tracker/city_market_tracker.tsv000.gz"
+from playwright.sync_api import sync_playwright
+
+DOWNLOADS_URL = "https://www.redfin.com/news/data-center/downloads/#card-housing_market"
 
 MARKER_START = "<!-- AUTO:PRICE:START -->"
 MARKER_END = "<!-- AUTO:PRICE:END -->"
@@ -41,49 +61,109 @@ MONTH_ABBR = ["Jan.", "Feb.", "Mar.", "Apr.", "May", "June", "July",
               "Aug.", "Sept.", "Oct.", "Nov.", "Dec."]
 
 
+def _months_back(year, month, back):
+    """Returns (year, month) for `back` months before year/month."""
+    total = year * 12 + (month - 1) - back
+    return total // 12, total % 12 + 1
+
+
+def _download_csv(dest_path):
+    """
+    Drives Redfin's Data Center download tool in a headless browser and
+    saves the resulting "Housing Market Tracker" CSV (geography: Cities,
+    coverage: All Cities) to dest_path. Raises on failure — there's no
+    sensible fallback if the site's UI has changed shape.
+    """
+    today = datetime.utcnow()
+    end_year, end_month = today.year, today.month
+    start_year, start_month = _months_back(end_year, end_month, 3)
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page()
+        page.goto(DOWNLOADS_URL, wait_until="domcontentloaded")
+
+        # Best-effort cookie-banner dismissal; don't fail the run if the
+        # banner isn't there or its markup has changed.
+        try:
+            page.get_by_role("button", name=re.compile("close", re.I)).first.click(timeout=5000)
+        except Exception:
+            pass
+
+        card = page.locator("#card-housing_market")
+        card.locator("select").nth(0).select_option("city")  # geography type
+        card.locator("select").nth(1).select_option("all")  # coverage
+        card.locator("select").nth(2).select_option(f"{start_month:02d}")  # start month
+        card.locator("select").nth(3).select_option(str(start_year))  # start year
+        card.locator("select").nth(4).select_option(f"{end_month:02d}")  # end month
+        card.locator("select").nth(5).select_option(str(end_year))  # end year
+
+        with page.expect_download(timeout=180000) as download_info:
+            card.locator("button.btn-download").click()
+            # A one-time "Tips for using this data" modal can appear first;
+            # confirm it if so, otherwise this is a no-op.
+            try:
+                page.locator("button.tips-download-btn").click(timeout=8000)
+            except Exception:
+                pass
+        download = download_info.value
+        download.save_as(str(dest_path))
+
+        browser.close()
+
+
 def fetch_latest_prices(target_regions):
     """
-    Streams the Redfin city_market_tracker file and returns, for each
-    requested "City, ST" region, the most recent (period_end, median_sale_price)
-    found for region_type == "city" and property_type == "All Residential".
+    Downloads the current Redfin "Housing Market Tracker" CSV (via the
+    headless-browser flow above) and returns, for each requested
+    "City, ST" region, the most recent (period_end, median_sale_price)
+    found for REGION TYPE == "City".
     """
-    print(f"Downloading {REDFIN_URL} ...", file=sys.stderr)
-    req = urllib.request.Request(REDFIN_URL, headers={"User-Agent": "deedanddoor-stats-bot/1.0"})
-    with urllib.request.urlopen(req, timeout=120) as resp:
-        raw = resp.read()
+    wanted = set(target_regions)
 
-    print(f"Downloaded {len(raw):,} bytes, decompressing + scanning ...", file=sys.stderr)
-    with gzip.GzipFile(fileobj=io.BytesIO(raw)) as gz:
-        text_stream = io.TextIOWrapper(gz, encoding="utf-8", errors="replace")
-        reader = csv.DictReader(text_stream, delimiter="\t")
+    with tempfile.TemporaryDirectory() as tmp:
+        csv_path = Path(tmp) / "redfin_city_market_tracker.csv"
+        print("Downloading Redfin's city market tracker CSV via headless browser ...", file=sys.stderr)
+        _download_csv(csv_path)
+        size = csv_path.stat().st_size
+        print(f"Downloaded {size:,} bytes, scanning ...", file=sys.stderr)
 
-        best = {}  # region -> (period_end date, median_sale_price str)
-        wanted = set(target_regions)
+        best = {}  # region -> (period_end date, median_sale_price, homes_sold)
+        with csv_path.open(newline="", encoding="utf-8", errors="replace") as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                if (row.get("REGION TYPE") or "").strip() != "City":
+                    continue
+                region = (row.get("REGION NAME") or "").strip()
+                if region not in wanted:
+                    continue
 
-        for row in reader:
-            if row.get("REGION_TYPE") != "place":
-                continue
-            if row.get("PROPERTY_TYPE") != "All Residential":
-                continue
-            region = (row.get("REGION") or "").strip()
-            if region not in wanted:
-                continue
+                period_end_raw = row.get("PERIOD END")
+                price_raw = row.get("MEDIAN SALE PRICE NSA ($)")
+                if not period_end_raw or not price_raw or price_raw == "NA":
+                    continue
+                try:
+                    period_end = datetime.strptime(period_end_raw[:10], "%Y-%m-%d")
+                    price = float(price_raw)
+                except ValueError:
+                    continue
 
-            period_end_raw = row.get("PERIOD_END")
-            price_raw = row.get("MEDIAN_SALE_PRICE")
-            if not period_end_raw or not price_raw:
-                continue
-            try:
-                period_end = datetime.strptime(period_end_raw[:10], "%Y-%m-%d")
-                price = float(price_raw)
-            except ValueError:
-                continue
+                try:
+                    homes_sold = float(row.get("HOMES SOLD") or 0)
+                except ValueError:
+                    homes_sold = 0
 
-            prev = best.get(region)
-            if prev is None or period_end > prev[0]:
-                best[region] = (period_end, price)
+                prev = best.get(region)
+                # Redfin's data can carry more than one region row with the
+                # same "City, ST" name (distinct REGION IDs for same-named
+                # places). Prefer the most recent period; break ties on
+                # whichever row reflects more actual sales.
+                if prev is None or period_end > prev[0] or (
+                    period_end == prev[0] and homes_sold > prev[2]
+                ):
+                    best[region] = (period_end, price, homes_sold)
 
-    return best
+    return {region: (period_end, price) for region, (period_end, price, _) in best.items()}
 
 
 def format_stat_block(period_end, price, indent):
