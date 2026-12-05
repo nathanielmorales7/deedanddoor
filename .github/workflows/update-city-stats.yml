@@ -21,6 +21,16 @@ jobs:
           playwright install --with-deps chromium
       - name: Update city page stats
         run: python3 scripts/update_city_stats.py
+      - name: Upload Redfin debug artifact on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: redfin-debug
+          path: |
+            redfin_debug.png
+            redfin_debug.html
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Commit and push if changed
         run: |
           git config user.name "deed-and-door-bot"
