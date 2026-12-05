@@ -18,10 +18,12 @@ How it works:
   1. Launches headless Chromium via Playwright and opens the Redfin Data
      Center Downloads page.
   2. On the "Housing Market Tracker" card: selects "Cities" as the
-     geography type, "All Cities" as coverage, and a date range covering
-     the last few months (so there's always at least one published month
-     to read, even right after a month flips over and the newest month
-     isn't published yet).
+     geography type and "All Cities" as coverage, leaves the end of the
+     date range at whatever the page itself already defaults it to (the
+     latest period Redfin has actually published — trying to compute that
+     date ourselves is exactly the kind of guess that breaks when their
+     publishing lag shifts), and only pulls the start of the range in a
+     few months to keep the download smaller/faster.
   3. Clicks "Download Data" (confirming the one-time "Tips for using this
      data" modal if it appears) and captures the resulting CSV download.
   4. For each city listed in cities.json, finds the most recent row where
@@ -74,10 +76,6 @@ def _download_csv(dest_path):
     coverage: All Cities) to dest_path. Raises on failure — there's no
     sensible fallback if the site's UI has changed shape.
     """
-    today = datetime.utcnow()
-    end_year, end_month = today.year, today.month
-    start_year, start_month = _months_back(end_year, end_month, 3)
-
     with sync_playwright() as p:
         browser = p.chromium.launch()
         # A realistic desktop UA + viewport: some sites serve a stripped-down
@@ -107,10 +105,19 @@ def _download_csv(dest_path):
 
             card.locator("select").nth(0).select_option("city")  # geography type
             card.locator("select").nth(1).select_option("all")  # coverage
+
+            # Leave the end-of-range selects (nth(4)/nth(5)) untouched — the
+            # page already defaults them to the latest period Redfin has
+            # actually published, which is exactly what we want and isn't
+            # something worth re-deriving (and risking getting wrong) here.
+            # Only pull the start of the range back a few months from that
+            # same default, so the file stays small without ever picking an
+            # end date the UI considers invalid.
+            end_month = int(card.locator("select").nth(4).input_value())
+            end_year = int(card.locator("select").nth(5).input_value())
+            start_year, start_month = _months_back(end_year, end_month, 3)
             card.locator("select").nth(2).select_option(f"{start_month:02d}")  # start month
             card.locator("select").nth(3).select_option(str(start_year))  # start year
-            card.locator("select").nth(4).select_option(f"{end_month:02d}")  # end month
-            card.locator("select").nth(5).select_option(str(end_year))  # end year
 
             with page.expect_download(timeout=180000) as download_info:
                 card.locator("button.btn-download").click()
