@@ -15,6 +15,10 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Install dependencies
+        run: |
+          pip install playwright
+          playwright install --with-deps chromium
       - name: Update city page stats
         run: python3 scripts/update_city_stats.py
       - name: Commit and push if changed
